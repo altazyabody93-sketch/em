@@ -3497,9 +3497,16 @@ def msg(key, **vals):
         safe[k] = v if isinstance(v, Raw) else esc(v)
     text = get_ui(key) or _msg_default(key)
     try:
-        return _fmt_vals(text, safe)
+        out = _fmt_vals(text, safe)
     except Exception:
-        return _fmt_vals(_msg_default(key), safe)
+        out = _fmt_vals(_msg_default(key), safe)
+    try:
+        if len(_KEYED_PREFIX) > 400:
+            _KEYED_PREFIX.clear()
+        _KEYED_PREFIX[out[:60]] = 1            # يُستثنى من «رسائل غير قابلة للتخصيص» لأنه مخصَّص بمفتاح
+    except Exception:
+        pass
+    return out
 
 
 def ui_has_custom(key):
@@ -3771,6 +3778,11 @@ with DB_LOCK:
     _c = _conn()
     _c.execute("CREATE TABLE IF NOT EXISTS btn_custom (bkey TEXT PRIMARY KEY, label TEXT, style TEXT, icon TEXT)")
     _c.execute("CREATE TABLE IF NOT EXISTS tpl_custom (tid TEXT PRIMARY KEY, text TEXT)")
+    for _col in ("emoji", "orig"):
+        try:
+            _c.execute(f"ALTER TABLE btn_custom ADD COLUMN {_col} TEXT")
+        except Exception:
+            pass
     _c.commit(); _c.close()
 
 DEFAULT_UI.setdefault("divider_line", "━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -3792,12 +3804,16 @@ _pattern_cache = []
 def _rebuild_patterns():
     _pattern_cache.clear()
     for k, cfg in _btn_cache.items():
-        if "*" in k:
+        if "*" in k and _BK_SEP not in k:
             try:
                 rx = re.compile("^" + re.escape(k).replace(r"\*", ".*") + "$")
                 _pattern_cache.append((rx, cfg))
             except Exception:
                 pass
+
+
+_BK_SEP = "\u241f"
+_btn_multi = []
 
 
 def _lookup_btn_cfg(key):
@@ -3812,13 +3828,21 @@ def _lookup_btn_cfg(key):
 
 
 def _load_btn_cache():
+    global _btn_multi
     with DB_LOCK:
         conn = _conn(); c = conn.cursor()
-        c.execute("SELECT bkey, label, style, icon FROM btn_custom")
+        c.execute("SELECT bkey, label, style, icon, emoji FROM btn_custom")
         rows = c.fetchall(); conn.close()
     _btn_cache.clear()
-    for k, label, style, icon in rows:
-        _btn_cache[k] = {"label": label, "style": style, "icon": icon}
+    multi = []
+    for k, label, style, icon, emoji in rows:
+        cfg = {"label": label, "style": style, "icon": icon, "emoji": emoji}
+        _btn_cache[k] = cfg
+        if _BK_SEP in k:
+            base, orig = k.split(_BK_SEP, 1)
+            rx = re.compile("^" + re.escape(base).replace(r"\*", ".*") + "$") if "*" in base else None
+            multi.append((base, rx, orig, cfg))
+    _btn_multi = multi
     _rebuild_patterns()
 
 
@@ -3835,6 +3859,18 @@ def _load_tpl_cache():
 _load_btn_cache()
 _rebuild_patterns()
 _load_tpl_cache()
+
+
+def _cz_orig_match(text, orig):
+    """هل نص الزر الحالي هو الزر الذي خُصِّص فعلاً؟ (* = جزء متغيّر). يمنع تغيير أزرار أخرى تشترك بنفس callback."""
+    if not orig:
+        return True
+    norm = lambda s: re.sub(r"\s+", " ", str(s or "")).strip()
+    rx = re.escape(norm(orig)).replace(r"\*", ".*")
+    try:
+        return re.fullmatch(rx, norm(text), re.S) is not None
+    except Exception:
+        return False
 
 
 def set_btn_custom(key, **changes):
@@ -3867,11 +3903,20 @@ _orig_btn = btn
 
 def btn(text, cb=None, url=None, style=None):
     key = cb if cb else (f"url:{url}" if url else f"txt:{text}")
-    cust, is_exact = _lookup_btn_cfg(key)
+    cust = None
+    for base, rx, orig, cfg in _btn_multi:
+        if (rx.match(key) if rx else base == key) and _cz_orig_match(text, orig):
+            cust = cfg
+            break
+    if cust is None:
+        cust, _exact = _lookup_btn_cfg(key)
     if cust:
         if cust.get("label"):
             text = cust["label"]
-        if cust.get("icon"):
+        em = cust.get("emoji")
+        if em:
+            text = _strip_lead(text) if em == "-" else f"{em} {_strip_lead(text)}"
+        elif cust.get("icon"):
             text = _strip_lead(text)
         if cust.get("style"):
             style = None if cust["style"] == "none" else cust["style"]
@@ -4056,6 +4101,7 @@ def _scan_source(src):
             self.assigns = [{}]
             self.tenv = [{}]
             self.buttons = []   # (func, key, label)
+            self.btn_raw = []   # (func, key, النص الأصلي مع * للأجزاء المتغيرة)
             self.rows = []      # (func, [key,...])
             self.tpls = []      # (func, parts)
 
@@ -4113,6 +4159,7 @@ def _scan_source(src):
             elif "*" not in label:
                 key = "txt:" + label
             clean = _derive_clean_label(label, key, self.func[-1])
+            self._last_raw = label
             return key, clean
 
         def visit_List(self, node):
@@ -4146,11 +4193,14 @@ def _scan_source(src):
             info = self._btn_info(node) if isinstance(node, _ast.Call) else None
             if info and info[0]:
                 self.buttons.append((self.func[-1], info[0], info[1]))
+                self.btn_raw.append((self.func[-1], info[0], str(getattr(self, "_last_raw", info[1]))))
             if fname == "edit_message_text" and node.args:
                 self._record_tpl(node.args[0])
             elif fname == "send_message" and len(node.args) > 1:
                 self._record_tpl(node.args[1])
             elif fname == "reply_to" and len(node.args) > 1:
+                self._record_tpl(node.args[1])
+            elif fname == "_show" and len(node.args) > 1:
                 self._record_tpl(node.args[1])
             self.generic_visit(node)
 
@@ -4167,7 +4217,7 @@ def _scan_source(src):
     groups = {}
     _self_prefixes = ("pbtn_", "pgrp_", "ptpl_", "admin_premium", "admin_backup_ui", "admin_restore_ui", "admin_backup_db", "admin_restore_db", "admin_buttons", "edit_btn_", "chg_name_", "chg_style_", "chg_row_")
     for fn, key, label in v.buttons:
-        if key.startswith(_self_prefixes) or fn in _PREMIUM_SELF_FUNCS or fn.startswith(("_dx", "cb_dx", "cmd_dx")):
+        if key.startswith(_self_prefixes) or fn in _PREMIUM_SELF_FUNCS or fn.startswith(("_dx", "cb_dx", "cmd_dx", "_cz", "cb_cz", "do_cz")):
             continue
         if "*" in key:
             glabel = _derive_clean_label(label, key, fn)
@@ -4177,7 +4227,7 @@ def _scan_source(src):
             bid = _ui_id(key, 8)
             fid, fo = fobj(fn)
             if bid not in buttons:
-                buttons[bid] = {"key": key, "label": glabel, "fid": fid}
+                buttons[bid] = {"key": key, "label": glabel, "fid": fid, "dyn": "*" in str(label), "raw": label}
                 bkeys[key] = bid
             if bid not in fo["btns"]:
                 fo["btns"].append(bid)
@@ -4185,7 +4235,7 @@ def _scan_source(src):
         bid = _ui_id(key, 8)
         fid, fo = fobj(fn)
         if bid not in buttons:
-            buttons[bid] = {"key": key, "label": label, "fid": fid}
+            buttons[bid] = {"key": key, "label": label, "fid": fid, "dyn": "*" in str(label), "raw": label}
             bkeys[key] = bid
         if bid not in fo["btns"]:
             fo["btns"].append(bid)
@@ -4341,7 +4391,7 @@ def _scan_source(src):
                 seen_now[lab] = seen_now.get(lab, 0) + 1
                 buttons[bid] = dict(buttons[bid], label=f"{lab} ({seen_now[lab]})")
 
-    return {"funcs": funcs, "buttons": buttons, "bkeys": bkeys, "tpls": tpls, "groups": groups}
+    return {"funcs": funcs, "buttons": buttons, "bkeys": bkeys, "tpls": tpls, "groups": groups, "btn_all": list(v.btn_raw)}
 
 
 _PREMIUM_SELF_FUNCS = (
@@ -4430,7 +4480,7 @@ def _match_msg_tpl(raw_text):
         sc = ui_scan()
         for tid, info in sc["tpls"].items():
             fn_name = sc["funcs"].get(info["fid"], {}).get("name", "")
-            if fn_name in _PREMIUM_SELF_FUNCS or fn_name.startswith(("_dx", "cb_dx", "cmd_dx")):
+            if fn_name in _PREMIUM_SELF_FUNCS or fn_name.startswith(("_dx", "cb_dx", "cmd_dx", "_cz", "cb_cz", "do_cz")):
                 continue
             rx = _tpl_rx_cache.get(tid)
             if rx is None:
@@ -4469,6 +4519,7 @@ def _dx_attach_page_btn(chat_id, raw_text, k):
 def _send_message(chat_id, text, *a, **k):
     _fix_markup(k)
     tid, fid = _dx_attach_page_btn(chat_id, text, k)
+    _note_unmatched(text, tid)
     out = _cosmetic(text, k)
     try:
         if _too_long(out):
@@ -4490,6 +4541,7 @@ def _edit_message_text(text, *a, **k):
     chat_id = k.get("chat_id") or (a[0] if len(a) > 0 else None)
     _fix_markup(k)
     tid, fid = _dx_attach_page_btn(chat_id, text, k)
+    _note_unmatched(text, tid)
     out = _cosmetic(text, k)
     res = None
     try:
@@ -7024,7 +7076,7 @@ def cb_admin(call):
              style="success" if host_paused() else "danger"))
     m.row(btn_green("🎯 التخصيص المباشر", "dx_toggle"), btn_blue("📤 سحب ملفات مستخدمين", "pull_0"))
     m.row(btn_green("🩺 مراقبة المشاريع", "admin_mon_0"), btn_green("👥 مشاريع المستخدمين", "admusr_0"))
-    m.row(btn_blue("📖 دليل الأدمن", "adm_guide"))
+    m.row(btn_blue("📖 دليل الأدمن", "adm_guide"), btn_green("🎨 مركز التخصيص", "cz_home"))
     m.add(btn_gray("🔙 رجوع", "main_menu"))
 
     try:
@@ -11154,6 +11206,699 @@ def cb_adm_all_go(call):
         bot.send_message(chat_id, render_progress("▶️ تشغيل كل المتوقفة", "✅", "❌", items) if items
                          else "ℹ️ لا توجد مشاريع متوقفة.", parse_mode="HTML")
     run_bg(work)
+
+
+_CZ = "\u2060"                 # علامة غير مرئية: تمنع احتساب شاشات المركز نفسها ضمن الكتالوج
+
+
+_CZ_PER = 8
+
+
+_CZ_SKIP_PREFIX = ("_cz", "cb_cz", "do_cz", "_dx", "cb_dx", "cmd_dx")
+
+
+_GAPS = {}
+
+
+_KEYED_PREFIX = {}
+
+
+_CZ_SECTIONS = [
+    ("home", "🏠 الرئيسية والترحيب", r"^(main_menu|cmd_start|cb_main|premium_main_menu)$"),
+    ("new", "➕ مشروع جديد ورفع", r"cb_new|github|do_github|do_bot_|bot_name|bot_photo|cb_pull|pull"),
+    ("bk", "💾 النسخ والاستعادة", r"backup|restore|bkc|pbk|_bk_|storage|cloud"),
+    ("mon", "🩺 المراقبة والمستخدمون", r"monitor|server|cb_adm_|admin_mon|admmon|users|do_adm_find|guard|_bulk_run|_render_user_view"),
+    ("files", "📁 الملفات والإعدادات", r"file|\bpf|env|pset|ptar|pmax|prst|_pf|_settings_markup"),
+    ("proj", "📦 المشاريع", r"proj|start|stop|restart|retry|logs|diag|events|openweb|new_proj|cb_type|msg_name|handle_doc|install|smart|addpkg|addfile|pkg|check|cdel|cb_del|upload"),
+    ("acct", "💳 الحساب والمحفظة والخطط", r"account|wallet|plan|recharge|rech|billing|balance|referral|gift|redeem|theme|color|shop|pay|upgrade|vip"),
+    ("help", "🛟 المساعدة والدعم", r"help|support|guide"),
+    ("cust", "🎨 التخصيص", r"ui_|button|btn|dx|ptpl|customiz|premium"),
+    ("admin", "👑 لوحة المطور", r"admin|adm_|ban|broadcast|maintenance|pause|stats|log|trusted|approved|_run_approved"),
+]
+
+
+_CZ_OTHER = ("other", "🧩 أخرى")
+
+
+def _cz_section_of(fname):
+    for key, title, rx in _CZ_SECTIONS:
+        if re.search(rx, fname):
+            return key
+    return _CZ_OTHER[0]
+
+
+def _cz_section_title(key):
+    for k, t, _ in _CZ_SECTIONS:
+        if k == key:
+            return t
+    return _CZ_OTHER[1]
+
+
+def _cz_skip(fname):
+    return fname in _PREMIUM_SELF_FUNCS or fname.startswith(_CZ_SKIP_PREFIX)
+
+
+def _cz_btns(sc):
+    """كل زر = (callback، نصه الأصلي كما في الكود): لا يختلط زران يشتركان بنفس callback ونصّاهما مختلف."""
+    cached = _CZ_CACHE.get("data")
+    if cached is not None and _CZ_CACHE.get("sc") is sc:
+        return cached
+    out = {}
+    pairs = list(sc.get("btn_all", []))
+    for bid0, b0 in sc["buttons"].items():                      # أزرار مسجّلة يدوياً في الماسح (القائمة الرئيسية)
+        pairs.append((sc["funcs"].get(b0["fid"], {}).get("name", "?"), b0["key"], b0.get("raw") or b0["label"]))
+    for fname, key, raw in pairs:
+        if _cz_skip(fname) or not key or key.startswith(("pbtn_", "pgrp_", "ptpl_", "edit_btn_", "chg_")):
+            continue
+        raw = str(raw or "")
+        bid = hashlib.md5((key + "|" + raw).encode("utf-8", "ignore")).hexdigest()[:8]
+        if bid in out:
+            continue
+        dyn = "*" in raw
+        clean = _derive_clean_label(raw, key, fname) if dyn else raw
+        out[bid] = {"key": key, "raw": raw, "dyn": dyn, "label": clean, "func": fname,
+                    "fid": _ui_id(fname, 8), "full": key + _BK_SEP + raw}
+    _CZ_CACHE["sc"] = sc
+    _CZ_CACHE["data"] = out
+    return out
+
+
+_CZ_CACHE = {}
+
+
+def _cz_catalog():
+    """كتالوج مرتب: {section: [(fid, اسم الشاشة, [btn ids], [tpl ids])]} مبني من مسح الكود الحي."""
+    sc = ui_scan()
+    btns = _cz_btns(sc)
+    by_fid = {}
+    for bid, b in btns.items():
+        by_fid.setdefault(b["fid"], []).append(bid)
+    out = {}
+    for fid, fo in sc["funcs"].items():
+        if _cz_skip(fo["name"]):
+            continue
+        bl = by_fid.get(fid, [])
+        tpls = [t for t in fo["tpls"] if t in sc["tpls"]]
+        if not bl and not tpls:
+            continue
+        title = (fo.get("title") or "").strip() or _cz_pretty(fo["name"])
+        out.setdefault(_cz_section_of(fo["name"]), []).append((fid, title, bl, tpls))
+    for k in out:
+        out[k].sort(key=lambda x: x[1])
+    return sc, out
+
+
+def _cz_pretty(fname):
+    s = re.sub(r"^(cb_|do_|_do_|hndl_|show_)", "", fname).replace("_", " ").strip()
+    return f"🔘 {s}" if s else "🔘 شاشة"
+
+
+def _cz_label(bid, sc):
+    b = _cz_btns(sc)[bid]
+    return re.sub(r"\s\(\d+\)$", "", str(b["label"]))
+
+
+def _cz_orig_of(b):
+    return b["raw"]
+
+
+def _cz_btn_custom(b):
+    return b["full"] in _btn_cache
+
+
+def _cz_tpl_custom(tid):
+    return tid in _tpl_cache
+
+
+def _cz_fmt_btn_item(bid, sc):
+    b = _cz_btns(sc)[bid]
+    mark = "✏️ " if _cz_btn_custom(b) else ""
+    return f"{mark}🔘 {b['label'].replace('*', '…')[:30]}"
+
+
+def _cz_fmt_tpl_item(tid, sc):
+    t = sc["tpls"][tid]
+    mark = "✏️ " if _cz_tpl_custom(tid) else ""
+    return f"{mark}💬 {t['preview'][:30] or '(نص)'}"
+
+
+def _cz_show(call, text, markup=None):
+    return _show(call, _CZ + text, markup)
+
+
+def _cz_back_row(m, target, label="🔙 رجوع"):
+    m.add(btn_gray(label, target))
+
+
+def _cz_home(call):
+    sc, cat = _cz_catalog()
+    n_b = len(sc["buttons"])
+    n_t = len(sc["tpls"]) + len(MSG_DEFS)
+    n_c = len(_btn_cache) + len(_tpl_cache) + sum(1 for k in MSG_DEFS if ui_has_custom(k))
+    txt = (
+        "<b>🎨 مركز التخصيص</b>\n\n"
+        f"🔘 أزرار قابلة للتخصيص: <code>{n_b}</code>\n"
+        f"💬 رسائل قابلة للتخصيص: <code>{n_t}</code>\n"
+        f"✏️ ما خصّصته حتى الآن: <code>{n_c}</code>\n\n"
+        "<b>أسرع طريقة تجد بها أي نص:</b>\n"
+        "• <b>🔍 بحث:</b> اكتب كلمة مما تراه في البوت فيظهر لك مكانها.\n"
+        "• <b>🎯 مباشر:</b> فعّله ثم اضغط أي زر في البوت فيظهر محرره.\n"
+        "• <b>🧭 تصفح:</b> الأقسام ← الشاشات ← الأزرار والرسائل.\n\n"
+        "<i>كل تخصيص يُحفظ في القاعدة ويبقى بعد إعادة التشغيل.</i>"
+    )
+    m = types.InlineKeyboardMarkup(row_width=2)
+    m.row(btn_green("🔍 بحث", "cz_find"), btn_green("🎯 تخصيص مباشر", "dx_toggle"))
+    m.row(btn_blue("🧭 تصفح الأقسام", "cz_secs"), btn_blue("📝 رسائل النظام", "cz_named_0"))
+    m.row(btn_blue("✏️ ما خصّصته", "cz_mine_0"), btn_blue("🧾 غير قابلة للتخصيص", "cz_gaps"))
+    m.row(btn_blue("🧪 فحص صحة التخصيص", "cz_audit"), btn_blue("📤 تصدير/استيراد", "admin_backup_ui"))
+    m.add(btn_gray("🔙 رجوع", "admin_panel"))
+    _cz_show(call, txt, m)
+
+
+def _cz_secs(call):
+    sc, cat = _cz_catalog()
+    m = types.InlineKeyboardMarkup(row_width=1)
+    order = [k for k, _t, _r in _CZ_SECTIONS] + [_CZ_OTHER[0]]
+    for key in order:
+        screens = cat.get(key, [])
+        if not screens:
+            continue
+        nb = sum(len(s[2]) for s in screens)
+        nt = sum(len(s[3]) for s in screens)
+        m.add(btn_blue(f"{_cz_section_title(key)} · {len(screens)} شاشة · {nb}🔘 {nt}💬", f"cz_sec_{key}_0"))
+    m.add(btn_gray("🔙 رجوع", "cz_home"))
+    _cz_show(call, "<b>🧭 الأقسام</b>\n\nاختر القسم ثم الشاشة ثم العنصر.", m)
+
+
+def _cz_sec(call, arg):
+    key, _, page_s = arg.rpartition("_")
+    page = int(page_s or 0)
+    sc, cat = _cz_catalog()
+    screens = cat.get(key, [])
+    pages = max(1, (len(screens) + _CZ_PER - 1) // _CZ_PER)
+    page = max(0, min(page, pages - 1))
+    m = types.InlineKeyboardMarkup(row_width=1)
+    for fid, title, btns, tpls in screens[page * _CZ_PER:(page + 1) * _CZ_PER]:
+        bmap = _cz_btns(sc)
+        custom = sum(1 for b in btns if _cz_btn_custom(bmap[b])) + sum(1 for t in tpls if _cz_tpl_custom(t))
+        m.add(btn_blue(f"{'✏️ ' if custom else ''}{title[:30]} · {len(btns)}🔘 {len(tpls)}💬", f"cz_scr_{fid}_0"))
+    nav = []
+    if page > 0:
+        nav.append(btn_blue("◀️", f"cz_sec_{key}_{page - 1}"))
+    if page < pages - 1:
+        nav.append(btn_blue("▶️", f"cz_sec_{key}_{page + 1}"))
+    if nav:
+        m.row(*nav)
+    m.add(btn_gray("🔙 الأقسام", "cz_secs"))
+    _cz_show(call, f"<b>{esc(_cz_section_title(key))}</b>\n\nالصفحة {page + 1}/{pages} — اختر الشاشة:", m)
+
+
+def _cz_scr(call, arg):
+    fid, _, page_s = arg.rpartition("_")
+    page = int(page_s or 0)
+    sc = ui_scan()
+    fo = sc["funcs"].get(fid)
+    if not fo:
+        bot.answer_callback_query(call.id, "الشاشة لم تعد موجودة", show_alert=True)
+        return
+    bmap = _cz_btns(sc)
+    items = [("b", b) for b, bb in bmap.items() if bb["fid"] == fid] + [("m", t) for t in fo["tpls"] if t in sc["tpls"]]
+    pages = max(1, (len(items) + _CZ_PER - 1) // _CZ_PER)
+    page = max(0, min(page, pages - 1))
+    m = types.InlineKeyboardMarkup(row_width=1)
+    for kind, ident in items[page * _CZ_PER:(page + 1) * _CZ_PER]:
+        if kind == "b":
+            m.add(btn_blue(_cz_fmt_btn_item(ident, sc), f"cz_b_{ident}"))
+        else:
+            m.add(btn_blue(_cz_fmt_tpl_item(ident, sc), f"cz_m_{ident}"))
+    nav = []
+    if page > 0:
+        nav.append(btn_blue("◀️", f"cz_scr_{fid}_{page - 1}"))
+    if page < pages - 1:
+        nav.append(btn_blue("▶️", f"cz_scr_{fid}_{page + 1}"))
+    if nav:
+        m.row(*nav)
+    m.add(btn_gray("🔙 القسم", f"cz_sec_{_cz_section_of(fo['name'])}_0"))
+    title = (fo.get("title") or "").strip() or _cz_pretty(fo["name"])
+    _cz_show(call, f"<b>{esc(title)}</b>\n<code>{esc(fo['name'])}</code>\n\n🔘 أزرار · 💬 رسائل (✏️ = مخصّص)\n"
+                   f"الصفحة {page + 1}/{pages}", m)
+
+
+_CZ_STYLES = [None, "success", "danger", "primary", "none"]
+
+
+_CZ_STYLE_NAME = {None: "افتراضي", "success": "🟢 أخضر", "danger": "🔴 أحمر", "primary": "🔵 أزرق", "none": "⚪ بلا لون"}
+
+
+def _cz_btn(call, bid):
+    sc = ui_scan()
+    b = _cz_btns(sc).get(bid)
+    if not b:
+        bot.answer_callback_query(call.id, "الزر لم يعد موجوداً", show_alert=True)
+        return
+    key, lab, dynamic = b["key"], b["raw"], b["dyn"]
+    cfg = _btn_cache.get(b["full"]) or {}
+    txt = (f"<b>🔘 تعديل زر</b>\n\n"
+           f"📍 الشاشة: <code>{esc(b['func'])}</code>\n"
+           f"🔑 المفتاح: <code>{esc(key)}</code>\n"
+           f"🏷️ الأصلي: <code>{esc(lab.replace('*', '…'))}</code>\n"
+           f"✏️ الحالي: <code>{esc(cfg.get('label') or '(نفس الأصلي)')}</code>\n"
+           f"🙂 الإيموجي: <code>{esc(cfg.get('emoji') or '(الأصلي)')}</code>\n"
+           f"🎨 اللون: {_CZ_STYLE_NAME.get(cfg.get('style'), cfg.get('style') or 'افتراضي')}\n")
+    if dynamic:
+        txt += ("\n⚠️ <i>نص هذا الزر ديناميكي (يتغير حسب المشروع/المستخدم)، لذلك يمكن تغيير "
+                "<b>الإيموجي واللون فقط</b> حتى لا تضيع بياناته.</i>")
+    if "*" in key:
+        txt += "\n🔁 <i>يُطبَّق على كل أزرار هذا النوع (مثلاً كل مشروع) التي لها نفس النص الأصلي فقط.</i>"
+    m = types.InlineKeyboardMarkup(row_width=2)
+    if not dynamic:
+        m.row(btn_green("✏️ تغيير النص", f"cz_bt_{bid}"), btn_blue("🙂 تغيير الإيموجي", f"cz_be_{bid}"))
+    else:
+        m.row(btn_blue("🙂 تغيير الإيموجي", f"cz_be_{bid}"))
+    m.row(btn_blue("🎨 تغيير اللون", f"cz_bc_{bid}"), btn_blue("👁 معاينة", f"cz_bp_{bid}"))
+    if _cz_btn_custom(b):
+        m.add(btn_red("♻️ استعادة الأصلي", f"cz_br_{bid}"))
+    m.add(btn_gray("🔙 رجوع", f"cz_scr_{b['fid']}_0"))
+    _cz_show(call, txt, m)
+
+
+def _cz_btn_preview(call, bid):
+    sc = ui_scan()
+    b = _cz_btns(sc).get(bid)
+    if not b:
+        return
+    lab = b["raw"].replace("*", "نموذج")
+    real = btn(lab, cb=b["key"].replace("*", "1"))
+    pb = types.InlineKeyboardButton(real.text, callback_data="noop")
+    if getattr(real, "style", None):
+        pb.style = real.style
+    if getattr(real, "icon_custom_emoji_id", None):
+        pb.icon_custom_emoji_id = real.icon_custom_emoji_id
+    bot.send_message(call.message.chat.id, _CZ + "👁 <b>معاينة الزر كما سيراه المستخدم:</b>", parse_mode="HTML",
+                     reply_markup=types.InlineKeyboardMarkup().add(pb))
+
+
+def _cz_btn_color(call, bid):
+    sc = ui_scan()
+    b = _cz_btns(sc).get(bid)
+    if not b:
+        return
+    cur = (_btn_cache.get(b["full"]) or {}).get("style")
+    nxt = _CZ_STYLES[(_CZ_STYLES.index(cur) + 1) % len(_CZ_STYLES)] if cur in _CZ_STYLES else _CZ_STYLES[1]
+    set_btn_custom(b["full"], style=nxt)
+    bot.answer_callback_query(call.id, f"اللون: {_CZ_STYLE_NAME.get(nxt)}")
+    _cz_btn(call, bid)
+
+
+def _cz_tpl_default(tid, sc):
+    return _tpl_text(sc["tpls"][tid]["parts"])
+
+
+def _cz_msg(call, tid):
+    sc = ui_scan()
+    t = sc["tpls"].get(tid)
+    if not t:
+        bot.answer_callback_query(call.id, "الرسالة لم تعد موجودة", show_alert=True)
+        return
+    fo = sc["funcs"].get(t["fid"], {})
+    cur = _tpl_cache.get(tid) or _cz_tpl_default(tid, sc)
+    names = ", ".join("{" + n + "}" for n in t["names"]) or "—"
+    txt = (f"<b>💬 تعديل رسالة</b>\n\n📍 الشاشة: <code>{esc(fo.get('name', '?'))}</code>\n"
+           f"🔣 المتغيرات: <code>{esc(names)}</code>\n"
+           f"{'✏️ <b>مخصّصة</b>' if _cz_tpl_custom(tid) else 'الأصلية (غير مخصّصة)'}\n\n"
+           f"<pre>{esc(cur[:2400])}</pre>")
+    m = types.InlineKeyboardMarkup(row_width=2)
+    m.row(btn_green("✏️ تعديل النص", f"cz_mt_{tid}"), btn_blue("👁 معاينة", f"cz_mp_{tid}"))
+    if _cz_tpl_custom(tid):
+        m.add(btn_red("♻️ استعادة الأصلي", f"cz_mr_{tid}"))
+    m.add(btn_gray("🔙 رجوع", f"cz_scr_{t['fid']}_0"))
+    _cz_show(call, txt, m)
+
+
+def _cz_msg_preview(call, tid):
+    sc = ui_scan()
+    t = sc["tpls"].get(tid)
+    if not t:
+        return
+    text = _tpl_cache.get(tid) or _cz_tpl_default(tid, sc)
+    sample = {n: f"‹{n}›" for n in t["names"]}
+    try:
+        out = _render_tpl(text, sample)
+    except Exception as e:
+        out = f"(تعذّرت المعاينة: {e})"
+    try:
+        bot.send_message(call.message.chat.id, _CZ + "👁 <b>معاينة (القيم مكان المتغيرات):</b>\n\n" + out, parse_mode="HTML")
+    except Exception:
+        bot.send_message(call.message.chat.id, _CZ + "👁 معاينة:\n\n" + _plain_from_html(out))
+
+
+def _cz_search(query):
+    q = query.strip().lower()
+    sc = ui_scan()
+    res = []
+    for bid, b in _cz_btns(sc).items():
+        cfg = _btn_cache.get(b["full"]) or {}
+        hay = f"{b['label']} {b['raw']} {cfg.get('label') or ''} {b['key']}".lower()
+        if q in hay:
+            res.append(("b", bid))
+    for tid, t in sc["tpls"].items():
+        fo = sc["funcs"].get(t["fid"], {})
+        if _cz_skip(fo.get("name", "")):
+            continue
+        hay = (_cz_tpl_default(tid, sc) + " " + (_tpl_cache.get(tid) or "")).lower()
+        if q in hay:
+            res.append(("m", tid))
+    for k, label in UI_TEMPLATES.items():
+        if k in MSG_DEFS and (q in label.lower() or q in (get_ui(k) or "").lower() or q in k.lower()):
+            res.append(("n", k))
+    return sc, res[:16]
+
+
+def _cz_named(call, page):
+    keys = list(MSG_DEFS.keys())
+    pages = max(1, (len(keys) + 9) // 10)
+    page = max(0, min(page, pages - 1))
+    m = types.InlineKeyboardMarkup(row_width=1)
+    for k in keys[page * 10:(page + 1) * 10]:
+        m.add(btn_blue(f"{'✏️ ' if ui_has_custom(k) else '📝 '}{UI_TEMPLATES.get(k, k)}", f"ui_edit_{k}"))
+    nav = []
+    if page > 0:
+        nav.append(btn_blue("◀️", f"cz_named_{page - 1}"))
+    if page < pages - 1:
+        nav.append(btn_blue("▶️", f"cz_named_{page + 1}"))
+    if nav:
+        m.row(*nav)
+    m.add(btn_red("♻️ استعادة كل الرسائل الافتراضية", "ui_reset_all"))
+    m.add(btn_gray("🔙 رجوع", "cz_home"))
+    _cz_show(call, "<b>📝 رسائل النظام</b>\n\nرسائل التشغيل والإيقاف والأخطاء والنسخ والاستعادة والمساعدة والدعم "
+                   "والتنبيهات، لكل واحدة استعادة للافتراضي.", m)
+
+
+def _cz_mine(call, page):
+    sc = ui_scan()
+    bmap = _cz_btns(sc)
+    by_full = {b["full"]: bid for bid, b in bmap.items()}
+    rows = []
+    for full, cfg in _btn_cache.items():
+        key, _, orig = full.partition(_BK_SEP)
+        bid = by_full.get(full)
+        desc = ", ".join(x for x in (("نص" if cfg.get("label") else ""), ("إيموجي" if cfg.get("emoji") else ""),
+                                      ("لون" if cfg.get("style") else ""), ("أيقونة" if cfg.get("icon") else "")) if x) or "—"
+        shown = cfg.get("label") or (orig.replace("*", "…") if orig else key)
+        rows.append((f"🔘 {shown[:24]} ({desc})", f"cz_b_{bid}" if bid else None))
+    for tid in _tpl_cache:
+        if tid in sc["tpls"]:
+            rows.append((f"💬 {sc['tpls'][tid]['preview'][:26]}", f"cz_m_{tid}"))
+        else:
+            rows.append(("💬 رسالة قديمة (نصها تغيّر في الكود)", None))
+    for k in MSG_DEFS:
+        if ui_has_custom(k):
+            rows.append((f"📝 {UI_TEMPLATES.get(k, k)[:28]}", f"ui_edit_{k}"))
+    pages = max(1, (len(rows) + 9) // 10)
+    page = max(0, min(page, pages - 1))
+    m = types.InlineKeyboardMarkup(row_width=1)
+    for label, cb in rows[page * 10:(page + 1) * 10]:
+        m.add(btn_blue(label, cb) if cb else btn_gray(label, "noop"))
+    nav = []
+    if page > 0:
+        nav.append(btn_blue("◀️", f"cz_mine_{page - 1}"))
+    if page < pages - 1:
+        nav.append(btn_blue("▶️", f"cz_mine_{page + 1}"))
+    if nav:
+        m.row(*nav)
+    m.add(btn_gray("🔙 رجوع", "cz_home"))
+    _cz_show(call, f"<b>✏️ ما خصّصته</b>\n\nالعدد: <code>{len(rows)}</code>" + ("" if rows else "\n\nلا يوجد تخصيص بعد."), m)
+
+
+def _note_unmatched(raw_text, tid):
+    """يُستدعى عند كل رسالة صادرة: إن لم تطابق أي قالب ولا مفتاح مسمّى تُسجَّل كفجوة حقيقية."""
+    try:
+        if tid or not isinstance(raw_text, str) or raw_text.startswith(_CZ):
+            return
+        if len(re.findall(r"[\u0600-\u06FFA-Za-z]", raw_text)) < 6:
+            return
+        if any(raw_text.startswith(p) for p in _KEYED_PREFIX):
+            return
+        k = hashlib.md5(raw_text[:60].encode("utf-8", "ignore")).hexdigest()[:10]
+        g = _GAPS.get(k)
+        if g:
+            g["count"] += 1
+        elif len(_GAPS) < 300:
+            _GAPS[k] = {"sample": raw_text[:160], "count": 1}
+    except Exception:
+        pass
+
+
+def _cz_gaps(call):
+    rows = sorted(_GAPS.values(), key=lambda g: -g["count"])[:12]
+    body = "\n\n".join(f"<b>×{g['count']}</b> <code>{esc(_display_text(g['sample'])[:90])}</code>" for g in rows)
+    txt = ("<b>🧾 رسائل ظهرت فعلاً ولا يمكن تخصيصها</b>\n\n"
+           + (body if rows else "لا توجد حتى الآن ✅ (تُسجَّل أثناء استخدام البوت؛ تصفّح شاشاته ثم عد هنا).")
+           + "\n\n<i>هذه نصوص تُركَّب أجزاؤها بالتجميع داخل الكود فلا يطابقها قالب ثابت. "
+             "أرسل لي أيّها يهمك وأحوّله إلى رسالة بمفتاح ثابت قابلة للتخصيص.</i>")
+    m = types.InlineKeyboardMarkup(row_width=1)
+    m.add(btn_red("🧹 مسح القائمة", "cz_gapsclear"))
+    m.add(btn_gray("🔙 رجوع", "cz_home"))
+    _cz_show(call, txt, m)
+
+
+def _load_multi_from_cache():
+    global _btn_multi
+    multi = []
+    for k, cfg in _btn_cache.items():
+        if _BK_SEP in k:
+            base, orig = k.split(_BK_SEP, 1)
+            rx = re.compile("^" + re.escape(base).replace(r"\*", ".*") + "$") if "*" in base else None
+            multi.append((base, rx, orig, cfg))
+    _btn_multi = multi
+
+
+def _cz_audit_run():
+    """يتحقق فعلياً: لكل زر ثابت النص هل يتغيّر نصه عند التخصيص؟ ولكل قالب رسالة هل يطابق نفسه دون تداخل؟"""
+    sc = ui_scan()
+    ok_b = dyn_b = bad_b = 0
+    bad_list = []
+    for bid, bb in _cz_btns(sc).items():
+        key, raw = bb["key"], bb["raw"]
+        sample_text = raw.replace("*", "نموذج")
+        sample_key = key.replace("*", "1")
+        full = bb["full"]
+        saved = _btn_cache.get(full)
+        probe = {"label": None if bb["dyn"] else "⟦T⟧", "style": None, "icon": None, "emoji": "🧪" if bb["dyn"] else None}
+        cfg = dict(probe)
+        _btn_cache[full] = cfg
+        _load_multi_from_cache()
+        try:
+            got = btn(sample_text, cb=sample_key).text
+            good = (got.startswith("🧪") if bb["dyn"] else got == "⟦T⟧")
+        except Exception:
+            good = False
+        finally:
+            if saved is None:
+                _btn_cache.pop(full, None)
+            else:
+                _btn_cache[full] = saved
+            _load_multi_from_cache()
+        if bb["dyn"]:
+            dyn_b += 1
+            if not good:
+                bad_b += 1
+                bad_list.append(f"🔘 {bb['label'][:24]} ({key[:24]})")
+        elif good:
+            ok_b += 1
+        else:
+            bad_b += 1
+            bad_list.append(f"🔘 {raw[:24]} ({key[:24]})")
+    ok_t = bad_t = 0
+    conflicts = []
+    for tid, t in sc["tpls"].items():
+        fo = sc["funcs"].get(t["fid"], {})
+        if _cz_skip(fo.get("name", "")):
+            continue
+        sample = _render_tpl(_tpl_text(t["parts"]), {n: "x" for n in t["names"]})
+        got, _fid = _match_msg_tpl(sample)
+        if got == tid:
+            ok_t += 1
+        else:
+            bad_t += 1
+            other = sc["tpls"].get(got, {}).get("preview", "?") if got else "لا شيء"
+            conflicts.append(f"💬 {t['preview'][:22]} ← يطابق: {other[:18]}")
+    return ok_b, dyn_b, bad_b, bad_list, ok_t, bad_t, conflicts
+
+
+def _cz_audit(call):
+    ok_b, dyn_b, bad_b, bad_list, ok_t, bad_t, conflicts = _cz_audit_run()
+    lines = [
+        "<b>🧪 فحص صحة التخصيص</b>", "",
+        f"🔘 أزرار يُطبَّق تخصيصها فعلاً: <b>{ok_b}</b>",
+        f"🔘 أزرار نصها ديناميكي (إيموجي/لون فقط): <b>{dyn_b}</b>",
+        f"🔘 أزرار لا يُطبَّق تخصيصها: <b>{bad_b}</b>",
+        f"💬 رسائل يُطبَّق تخصيصها فعلاً: <b>{ok_t}</b>",
+        f"💬 رسائل متداخلة مع غيرها: <b>{bad_t}</b>",
+    ]
+    for x in (bad_list + conflicts)[:10]:
+        lines.append(f"• {esc(x)}")
+    if not (bad_b or bad_t):
+        lines.append("\n✅ كل ما في الكتالوج يُطبَّق عند الإرسال الفعلي.")
+    m = types.InlineKeyboardMarkup()
+    m.add(btn_gray("🔙 رجوع", "cz_home"))
+    _cz_show(call, "\n".join(lines), m)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("cz_"))
+def cb_cz(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id, "🚫 للمطور فقط", show_alert=True)
+        return
+    _, _, rest = call.data.partition("_")
+    cmd, _, arg = rest.partition("_")
+    uid = call.from_user.id
+    bot.answer_callback_query(call.id)
+    user_states.pop(uid, None) if cmd in ("home", "secs", "sec", "scr", "b", "m", "mine", "gaps", "audit", "named") else None
+    if cmd == "home":
+        _cz_home(call)
+    elif cmd == "secs":
+        _cz_secs(call)
+    elif cmd == "sec":
+        _cz_sec(call, arg)
+    elif cmd == "scr":
+        _cz_scr(call, arg)
+    elif cmd == "b":
+        _cz_btn(call, arg)
+    elif cmd == "m":
+        _cz_msg(call, arg)
+    elif cmd == "bp":
+        _cz_btn_preview(call, arg)
+    elif cmd == "mp":
+        _cz_msg_preview(call, arg)
+    elif cmd == "bc":
+        _cz_btn_color(call, arg)
+    elif cmd == "br":
+        b = _cz_btns(ui_scan()).get(arg)
+        if b:
+            reset_btn_custom(b["full"])
+        _cz_btn(call, arg)
+    elif cmd == "mr":
+        with DB_LOCK:
+            conn = _conn(); conn.execute("DELETE FROM tpl_custom WHERE tid=?", (arg,)); conn.commit(); conn.close()
+        _load_tpl_cache()
+        _cz_msg(call, arg)
+    elif cmd in ("bt", "be", "mt"):
+        sc = ui_scan()
+        user_states[uid] = f"cz_wait_{cmd}_{arg}"
+        back = f"cz_b_{arg}" if cmd in ("bt", "be") else f"cz_m_{arg}"
+        m = types.InlineKeyboardMarkup()
+        m.add(btn_red("❌ إلغاء", back))
+        if cmd == "bt":
+            prompt = "✏️ أرسل <b>النص الجديد</b> للزر (حتى 40 حرفاً، يمكن أن يتضمن إيموجي)."
+        elif cmd == "be":
+            prompt = "🙂 أرسل <b>الإيموجي الجديد</b> فقط (أو <code>-</code> لإزالة الإيموجي)."
+        else:
+            t = sc["tpls"].get(arg, {"names": []})
+            prompt = ("✏️ أرسل <b>النص الجديد</b> للرسالة (HTML مدعوم).\n"
+                      f"🔣 المتغيرات المسموحة: <code>{esc(', '.join('{' + n + '}' for n in t['names']) or '—')}</code>")
+        _cz_show(call, prompt, m)
+    elif cmd == "find":
+        user_states[uid] = "cz_wait_find_"
+        m = types.InlineKeyboardMarkup()
+        m.add(btn_red("❌ إلغاء", "cz_home"))
+        _cz_show(call, "🔍 اكتب <b>كلمة</b> مما تراه في البوت (نص زر أو رسالة) وسأريك مكانه.", m)
+    elif cmd == "mine":
+        _cz_mine(call, int(arg or 0))
+    elif cmd == "named":
+        _cz_named(call, int(arg or 0))
+    elif cmd == "gaps":
+        _cz_gaps(call)
+    elif cmd == "gapsclear":
+        _GAPS.clear()
+        _cz_gaps(call)
+    elif cmd == "audit":
+        _cz_audit(call)
+
+
+@bot.message_handler(func=lambda m: user_states.get(m.from_user.id, "").startswith("cz_wait_"))
+def do_cz_input(msg_):
+    uid = msg_.from_user.id
+    if not is_admin(uid):
+        return
+    _, _, rest = user_states[uid].partition("cz_wait_")
+    cmd, _, arg = rest.partition("_")
+    text = (msg_.text or "").strip()
+    sc = ui_scan()
+    if not text:
+        bot.reply_to(msg_, "❌ أرسل نصاً.")
+        return
+    if cmd == "find":
+        user_states.pop(uid, None)
+        sc, res = _cz_search(text)
+        m = types.InlineKeyboardMarkup(row_width=1)
+        for kind, ident in res:
+            if kind == "b":
+                fn = _cz_btns(sc)[ident]["func"]
+                m.add(btn_blue(f"{_cz_fmt_btn_item(ident, sc)} · {fn[:16]}", f"cz_b_{ident}"))
+            elif kind == "n":
+                m.add(btn_blue(f"{'✏️ ' if ui_has_custom(ident) else '📝 '}{UI_TEMPLATES.get(ident, ident)[:34]}", f"ui_edit_{ident}"))
+            else:
+                fn = sc["funcs"].get(sc["tpls"][ident]["fid"], {}).get("name", "?")
+                m.add(btn_blue(f"{_cz_fmt_tpl_item(ident, sc)} · {fn[:16]}", f"cz_m_{ident}"))
+        m.add(btn_gray("🔙 المركز", "cz_home"))
+        bot.reply_to(msg_, _CZ + (f"🔍 نتائج «{esc(text)}»: <b>{len(res)}</b>" if res else f"🔍 لا نتائج لـ «{esc(text)}»."),
+                     parse_mode="HTML", reply_markup=m)
+        return
+    if cmd == "bt":
+        b = _cz_btns(sc).get(arg)
+        if not b:
+            user_states.pop(uid, None)
+            return
+        if len(text) > 40:
+            bot.reply_to(msg_, "❌ النص طويل (الحد 40 حرفاً).")
+            return
+        set_btn_custom(b["full"], label=text)
+        user_states.pop(uid, None)
+        done = f"✅ حُفظ نص الزر: <code>{esc(text)}</code>"
+        back = f"cz_b_{arg}"
+    elif cmd == "be":
+        b = _cz_btns(sc).get(arg)
+        if not b:
+            user_states.pop(uid, None)
+            return
+        em = text.strip()
+        if em != "-" and (len(em) > 8 or re.search(r"[A-Za-z0-9\u0600-\u06FF]", em)):
+            bot.reply_to(msg_, "❌ أرسل إيموجي فقط (بدون حروف أو أرقام) أو <code>-</code> للإزالة.", parse_mode="HTML")
+            return
+        set_btn_custom(b["full"], emoji=em)
+        user_states.pop(uid, None)
+        done = f"✅ حُفظ الإيموجي: {esc(em)}"
+        back = f"cz_b_{arg}"
+    elif cmd == "mt":
+        t = sc["tpls"].get(arg)
+        if not t:
+            user_states.pop(uid, None)
+            return
+        value = _entities_to_html(msg_.text or "", msg_.entities).strip()
+        ok, why = validate_telegram_html(value)
+        if not ok:
+            bot.reply_to(msg_, f"❌ تنسيق HTML غير صالح: {esc(why)}", parse_mode="HTML")
+            return
+        used = set(re.findall(r"\{(\w+)\}", value))
+        unknown = sorted(used - set(t["names"]))
+        if unknown:
+            bot.reply_to(msg_, "❌ متغيرات غير موجودة: <code>" + esc(", ".join("{" + u + "}" for u in unknown)) +
+                         "</code>\nالمسموح: <code>" + esc(", ".join("{" + n + "}" for n in t["names"])) + "</code>",
+                         parse_mode="HTML")
+            return
+        with DB_LOCK:
+            conn = _conn(); conn.execute("REPLACE INTO tpl_custom (tid, text) VALUES (?, ?)", (arg, value)); conn.commit(); conn.close()
+        _load_tpl_cache()
+        user_states.pop(uid, None)
+        done = "✅ حُفظ نص الرسالة وسيظهر للمستخدمين فوراً."
+        back = f"cz_m_{arg}"
+    else:
+        user_states.pop(uid, None)
+        return
+    m = types.InlineKeyboardMarkup()
+    m.row(btn_blue("👁 معاينة", f"cz_bp_{arg}" if cmd in ("bt", "be") else f"cz_mp_{arg}"), btn_gray("🔙 رجوع", back))
+    bot.reply_to(msg_, _CZ + done, parse_mode="HTML", reply_markup=m)
 
 
 def _html_mode(k):
