@@ -3816,6 +3816,22 @@ _BK_SEP = "\u241f"
 _btn_multi = []
 
 
+def _ensure_btn_schema():
+    """ترقية جدول الأزرار تلقائياً (يُستدعى قبل أي قراءة/كتابة): قواعد v12 القديمة أو المستعادة لا تحوي عمود emoji."""
+    with DB_LOCK:
+        conn = _conn()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS btn_custom (bkey TEXT PRIMARY KEY, label TEXT, style TEXT, icon TEXT)")
+            conn.execute("CREATE TABLE IF NOT EXISTS tpl_custom (tid TEXT PRIMARY KEY, text TEXT)")
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(btn_custom)")}
+            for col in ("emoji", "orig"):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE btn_custom ADD COLUMN {col} TEXT")
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def _lookup_btn_cfg(key):
     """تخصيص دقيق لهذا الزر بالذات أولاً، ثم تخصيص جماعي (إيموجي/لون) لعائلة الأزرار المتشابهة."""
     exact = _btn_cache.get(key)
@@ -3829,6 +3845,7 @@ def _lookup_btn_cfg(key):
 
 def _load_btn_cache():
     global _btn_multi
+    _ensure_btn_schema()
     with DB_LOCK:
         conn = _conn(); c = conn.cursor()
         c.execute("SELECT bkey, label, style, icon, emoji FROM btn_custom")
@@ -5181,6 +5198,7 @@ def export_customization():
 
 
 def import_customization(data):
+    """استيراد ملف تخصيص (v12 أو v13). يتحقق من كل شيء أولاً، ولا يترك استيراداً نصف مكتمل."""
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("ملف التخصيص غير صالح (version مفقود أو غير مدعوم)")
     for req_k in ("buttons", "templates", "ui"):
@@ -5190,41 +5208,51 @@ def import_customization(data):
         raise ValueError("صيغة الحقل buttons_main غير صالحة")
     if not any(k in data for k in ("buttons", "templates", "ui", "buttons_main")):
         raise ValueError("الملف لا يحتوي على أي بيانات تخصيص")
+    _ensure_btn_schema()
 
-    # التحقق الكامل قبل تعديل قاعدة البيانات
     clean_btns = []
     for k, c in (data.get("buttons") or {}).items():
-        if isinstance(k, str) and isinstance(c, dict):
+        if isinstance(k, str) and isinstance(c, dict) and len(k) < 300:
             icon = c.get("icon") if isinstance(c.get("icon"), str) and re.fullmatch(r"\d{5,}", c.get("icon") or "") else None
             label = c.get("label") if isinstance(c.get("label"), str) and len(c["label"]) <= 40 else None
             style = c.get("style") if c.get("style") in BTN_STYLES else None
-            if icon or label or style:
-                clean_btns.append((k, icon, label, style))
-
+            emoji = c.get("emoji") if isinstance(c.get("emoji"), str) and 0 < len(c["emoji"]) <= 8 else None
+            if icon or label or style or emoji:
+                clean_btns.append((k, icon, label, style, emoji))
     clean_tpls = []
     for tid, text in (data.get("templates") or {}).items():
         if isinstance(tid, str) and re.fullmatch(r"[0-9a-f]{10}", tid) and isinstance(text, str) and 0 < len(text) <= 3500:
             clean_tpls.append((tid, text))
-
     clean_ui = []
     for k, v in (data.get("ui") or {}).items():
         if isinstance(k, str) and isinstance(v, str) and len(v) <= 3000:
             clean_ui.append((k, v))
-
     clean_main = []
     for k, v in (data.get("buttons_main") or {}).items():
-        if k in DEFAULT_BUTTONS and isinstance(v, list) and len(v) == 3:
-            clean_main.append((k, str(v[0])[:60], v[1] if v[1] in BTN_STYLES + (None, "") else None, int(v[2])))
+        try:
+            if k in DEFAULT_BUTTONS and isinstance(v, list) and len(v) == 3:
+                clean_main.append((k, str(v[0])[:60], v[1] if v[1] in BTN_STYLES + (None, "") else None, int(v[2])))
+        except Exception:
+            continue
 
     nb = nt = nu = nm = 0
-    for k, icon, label, style in clean_btns:
-        set_btn_custom(k, icon=icon, label=label, style=style); nb += 1
-    for tid, text in clean_tpls:
-        with DB_LOCK:
-            conn = _conn(); c = conn.cursor()
-            c.execute("REPLACE INTO tpl_custom (tid, text) VALUES (?, ?)", (tid, text))
-            conn.commit(); conn.close()
-        nt += 1
+    with DB_LOCK:
+        conn = _conn()
+        try:
+            for k, icon, label, style, emoji in clean_btns:
+                conn.execute("INSERT OR IGNORE INTO btn_custom (bkey) VALUES (?)", (k,))
+                conn.execute("UPDATE btn_custom SET icon=?, label=?, style=?, emoji=? WHERE bkey=?", (icon, label, style, emoji, k))
+                nb += 1
+            for tid, text in clean_tpls:
+                conn.execute("REPLACE INTO tpl_custom (tid, text) VALUES (?, ?)", (tid, text))
+                nt += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    _load_btn_cache()
     _load_tpl_cache()
     for k, v in clean_ui:
         set_ui(k, v); nu += 1
@@ -9352,6 +9380,10 @@ def local_backup_loop():
 
 
 def _ensure_extra_tables():
+    try:
+        _ensure_btn_schema()
+    except Exception as e:
+        print(f"[Schema] {e}")
     with DB_LOCK:
         conn = _conn()
         try:
