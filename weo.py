@@ -2027,6 +2027,74 @@ def _ensure_deps(pid, p, entry_path, log_line):
         pstate_set(pid, install_status="ok", install_detail=f"تم تثبيت {len(needed_now)} مكتبة")
 
 
+_NODE_INSTALL_LOCK = threading.Lock()      # تثبيت Node واحد فقط في كل مرة
+
+
+def _safe_node_install(path, log_fh, env, use_yarn=False, log=None):
+    """npm/yarn install بحماية: حد رام + حماية الاستضافة + قفل + تنظيف عند الفشل."""
+    limit_mb = int(_env_num("INSTALL_MAX_RAM_MB", 400))
+    host_pct = int(_env_num("INSTALL_HOST_RAM_PCT", 85))
+    timeout = int(_env_num("INSTALL_TIMEOUT_SEC", 900))
+    if use_yarn:
+        cmd = ["yarn", "install", "--network-concurrency", "2", "--non-interactive"]
+    else:
+        cmd = ["npm", "install", "--no-audit", "--no-fund", "--no-progress", "--omit=dev",
+               "--prefer-offline", "--maxsockets=2", "--loglevel=error"]
+    e = dict(env or os.environ)
+    e["NODE_OPTIONS"] = f"--max-old-space-size={max(128, limit_mb // 2)}"
+    e["npm_config_cache"] = os.path.join(path, ".npm_cache")
+    e["PUPPETEER_SKIP_DOWNLOAD"] = "1"
+    e["PUPPETEER_SKIP_CHROMIUM_DOWNLOAD"] = "1"
+    nm = os.path.join(path, "node_modules")
+    if log:
+        log("⏳ بانتظار دور التثبيت..." if _NODE_INSTALL_LOCK.locked() else "📦 " + " ".join(cmd))
+    with _NODE_INSTALL_LOCK:
+        kw = {"start_new_session": True} if os.name != "nt" else {}
+        try:
+            proc = subprocess.Popen(cmd, cwd=path, stdout=log_fh, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, env=e, **kw)
+        except Exception as ex:
+            return False, f"تعذر تشغيل المثبّت: {ex}"
+        t0, reason = time.time(), None
+        while proc.poll() is None:
+            time.sleep(1)
+            used = 0.0
+            hp = 0.0
+            if psutil:
+                try:
+                    used = _tree_usage(proc.pid)[0]
+                    hp = psutil.virtual_memory().percent
+                except Exception:
+                    pass
+            if used > limit_mb:
+                reason = f"التثبيت تجاوز {limit_mb}MB رام ({used:.0f}MB) فأُوقف لحماية الاستضافة"
+            elif hp >= host_pct:
+                reason = f"رام الاستضافة وصلت {hp:.0f}% فأُوقف التثبيت لحمايتها"
+            elif time.time() - t0 > timeout:
+                reason = f"انتهت مهلة التثبيت ({timeout // 60} دقيقة)"
+            if reason:
+                _kill_group(proc.pid, _SIGKILL, proc)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                shutil.rmtree(nm, ignore_errors=True)
+                shutil.rmtree(e["npm_config_cache"], ignore_errors=True)
+                return False, reason
+        rc = proc.returncode
+    shutil.rmtree(e["npm_config_cache"], ignore_errors=True)
+    if rc != 0:
+        shutil.rmtree(nm, ignore_errors=True)
+        return False, f"فشل التثبيت (رمز {rc}) راجع السجلات"
+    os.makedirs(nm, exist_ok=True)
+    try:
+        with open(os.path.join(nm, ".weo_install_ok"), "w") as fh:
+            fh.write(str(int(time.time())))
+    except Exception:
+        pass
+    return True, f"اكتمل تثبيت الحزم في {int(time.time() - t0)} ثانية"
+
+
 def _build_cmd(pid, p, entry_path, log_fh, log_line, env):
     """يرجع (cmd, خطأ_HTML). يجهّز venv/المكتبات (python) أو npm (node)."""
     entry = p[5]
@@ -2047,19 +2115,16 @@ def _build_cmd(pid, p, entry_path, log_fh, log_line, env):
         if ensure_node_package_json(p[4], entry):
             log_line("📝 تم إنشاء package.json تلقائياً")
             _sp(pid, note="📝 تم توليد package.json")
-        if not os.path.exists(os.path.join(p[4], "node_modules")):
+        _nm = os.path.join(p[4], "node_modules")
+        if not os.path.exists(os.path.join(_nm, ".weo_install_ok")):
             use_yarn = os.path.isfile(os.path.join(p[4], "yarn.lock")) and shutil.which("yarn")
-            inst = ["yarn", "install"] if use_yarn else ["npm", "install", "--no-audit", "--no-fund"]
-            log_line(f"📦 {' '.join(inst)} ...")
-            _sp(pid, note=f"📦 جاري تشغيل {inst[0]} install...")
-            try:
-                rc = _run_logged(inst, p[4], log_fh, env, timeout=600)
-                _sp(pid, note="✅ اكتمل تثبيت حزم Node.js" if rc == 0 else "⚠️ تحذير أثناء التثبيت")
-                pstate_set(pid, install_status="ok" if rc == 0 else "failed",
-                           install_detail="npm install" + (" نجح" if rc == 0 else f" فشل (رمز {rc})"))
-            except Exception as e:
-                log_line(f"⚠️ npm install: {e}")
-                pstate_set(pid, install_status="failed", install_detail=f"npm: {str(e)[:80]}")
+            _sp(pid, note="📦 تثبيت حزم Node.js (وضع آمن للرام)...")
+            ok_i, msg_i = _safe_node_install(p[4], log_fh, env, bool(use_yarn), log_line)
+            log_line(("✅ " if ok_i else "❌ ") + msg_i)
+            _sp(pid, note=("✅ " if ok_i else "❌ ") + msg_i[:60])
+            pstate_set(pid, install_status="ok" if ok_i else "failed", install_detail=msg_i[:80])
+            if not ok_i:
+                return None, "❌ فشل تثبيت الحزم: " + esc(msg_i) + "\n🛡 الاستضافة سليمة وما تأثرت."
         else:
             pstate_set(pid, install_status="ok", install_detail="node_modules موجودة")
         return [node_bin, entry], None
@@ -2578,12 +2643,14 @@ def _guard_tick():
             if proc.poll() is not None:
                 continue
             p = get_project(pid)
-            if not p or is_admin(p[1]):
+            if not p:
                 continue
             rss, secs = _tree_usage(proc.pid)
         except Exception:
             continue
         usage[pid] = (rss, p)
+        if is_admin(p[1]):
+            continue          # الأدمن بلا حد فردي، لكنه يُحسب عند ضغط ذاكرة الاستضافة
         now = time.time()
         prev = _cpu_last.get(pid)
         _cpu_last[pid] = (now, secs)
@@ -3121,8 +3188,29 @@ def _run_pip(cmd, timeout):
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 stdin=subprocess.DEVNULL, env=env, **kw)
+        _stop = threading.Event()
+        _why = []
+
+        def _pip_watch():
+            lim = int(_env_num("INSTALL_MAX_RAM_MB", 400))
+            hpct = int(_env_num("INSTALL_HOST_RAM_PCT", 85))
+            while not _stop.wait(1.0):
+                if not psutil or proc.poll() is not None:
+                    return
+                try:
+                    used = _tree_usage(proc.pid)[0]
+                    hp = psutil.virtual_memory().percent
+                except Exception:
+                    continue
+                if used > lim or hp >= hpct:
+                    _why.append(f"تثبيت المكتبات أُوقف لحماية الاستضافة (رام {used:.0f}MB / سيرفر {hp:.0f}%)")
+                    _kill_group(proc.pid, _SIGKILL, proc)
+                    return
+        threading.Thread(target=_pip_watch, daemon=True).start()
         try:
             out, _ = proc.communicate(timeout=timeout)
+            if _why:
+                return -9, _why[0]
             return proc.returncode, out or ""
         except subprocess.TimeoutExpired:
             _kill_group(proc.pid, _SIGKILL, proc)
@@ -4461,19 +4549,39 @@ def _tpl_regex(parts):
     return re.compile("^" + rx + "$", re.S), names
 
 
+def _tpl_static_len(parts):
+    return sum(len(v.strip()) for k, v in parts if k == "s")
+
+
 def apply_templates(text):
+    """يطبّق القالب المخصص الأدق (الأطول نصاً ثابتاً) بدل أول مطابقة عشوائية."""
     if not _tpl_cache or not isinstance(text, str):
         return text
+    best = None
     for tid, new_text in list(_tpl_cache.items()):
+        info = ui_scan()["tpls"].get(tid)
+        if not info:
+            continue
         rx = _tpl_rx_cache.get(tid)
         if rx is None:
-            info = ui_scan()["tpls"].get(tid)
-            if not info:
-                continue
             rx = _tpl_rx_cache[tid] = _tpl_regex(info["parts"])
         m = rx[0].match(text)
         if m:
-            return _render_tpl(new_text, dict(zip(rx[1], m.groups())))
+            score = _tpl_static_len(info["parts"])
+            if best is None or score > best[0]:
+                best = (score, new_text, dict(zip(rx[1], m.groups())), tid)
+    if best:
+        # لا نسمح لقالب عام مخصص أن يخطف نصاً يخص قالباً أدق غير مخصص
+        try:
+            for tid2, info2 in ui_scan()["tpls"].items():
+                if tid2 == best[3] or tid2 in _tpl_cache:
+                    continue
+                rx2 = _tpl_rx_cache.get(tid2) or _tpl_rx_cache.setdefault(tid2, _tpl_regex(info2["parts"]))
+                if _tpl_static_len(info2["parts"]) > best[0] and rx2[0].match(text):
+                    return text
+        except Exception:
+            pass
+        return _render_tpl(best[1], best[2])
     return text
 
 
@@ -4495,6 +4603,7 @@ def _match_msg_tpl(raw_text):
         return None, None
     try:
         sc = ui_scan()
+        best = None
         for tid, info in sc["tpls"].items():
             fn_name = sc["funcs"].get(info["fid"], {}).get("name", "")
             if fn_name in _PREMIUM_SELF_FUNCS or fn_name.startswith(("_dx", "cb_dx", "cmd_dx", "_cz", "cb_cz", "do_cz")):
@@ -4503,7 +4612,11 @@ def _match_msg_tpl(raw_text):
             if rx is None:
                 rx = _tpl_rx_cache[tid] = _tpl_regex(info["parts"])
             if rx[0].match(raw_text):
-                return tid, info["fid"]
+                score = _tpl_static_len(info["parts"])
+                if best is None or score > best[0]:
+                    best = (score, tid, info["fid"])
+        if best:
+            return best[1], best[2]
     except Exception:
         pass
     return None, None
