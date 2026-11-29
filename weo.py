@@ -148,6 +148,56 @@ def _env_num(name, default, cast=int):
         return default
 
 
+def container_mem():
+    """ذاكرة الحاوية الحقيقية (cgroup) — psutil وحده يعرض ذاكرة الجهاز كله فلا يرى حد الاستضافة المجانية."""
+    vm = psutil.virtual_memory() if psutil else None
+    limit = used = None
+    try:
+        if os.path.exists("/sys/fs/cgroup/memory.max"):
+            raw = open("/sys/fs/cgroup/memory.max").read().strip()
+            if raw != "max":
+                limit = int(raw)
+                used = int(open("/sys/fs/cgroup/memory.current").read().strip())
+                try:
+                    for ln in open("/sys/fs/cgroup/memory.stat"):
+                        if ln.startswith("inactive_file "):
+                            used -= int(ln.split()[1]); break
+                except Exception:
+                    pass
+        elif os.path.exists("/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+            limit = int(open("/sys/fs/cgroup/memory/memory.limit_in_bytes").read().strip())
+            used = int(open("/sys/fs/cgroup/memory/memory.usage_in_bytes").read().strip())
+            try:
+                for ln in open("/sys/fs/cgroup/memory/memory.stat"):
+                    if ln.startswith("total_inactive_file "):
+                        used -= int(ln.split()[1]); break
+            except Exception:
+                pass
+    except Exception:
+        limit = used = None
+    if limit and used is not None and (vm is None or limit < vm.total):
+        used = max(used, 0)
+        return SimpleNamespace(total=limit, used=used, percent=round(used / limit * 100.0, 1))
+    if vm is not None:
+        return SimpleNamespace(total=vm.total, used=vm.used, percent=vm.percent)
+    return SimpleNamespace(total=0, used=0, percent=0.0)
+
+
+def install_ram_limit_mb():
+    """سقف رام التثبيت: لا يزيد عن 45% من ذاكرة الحاوية بعد حساب استهلاك البوت نفسه."""
+    cap = int(_env_num("INSTALL_MAX_RAM_MB", 400))
+    try:
+        cm = container_mem()
+        total_mb = cm.total / 1048576.0
+        own = psutil.Process(os.getpid()).memory_info().rss / 1048576.0 if psutil else 100
+        if 0 < total_mb < 4096:
+            cap = min(cap, int(total_mb * 0.80 - own - 60))
+    except Exception:
+        pass
+    return max(cap, 120)
+
+
+
 # ---- حدود الأمان والموارد (تُضبط من متغيرات البيئة) ----
 MAX_ZIP_FILES = _env_num("MAX_ZIP_FILES", 4000)
 MAX_ZIP_TOTAL_MB = _env_num("MAX_ZIP_TOTAL_MB", 300)
@@ -538,7 +588,7 @@ def extract_bot_info_project(pdir):
 def get_server_metrics():
     if not psutil:
         return {"cpu": 0.0, "ram_pct": 0.0, "ram_used": 0.0, "ram_total": 0.0, "disk_pct": 0.0, "disk_used": 0.0, "disk_total": 0.0}
-    vm = psutil.virtual_memory()
+    vm = container_mem()
     dk = psutil.disk_usage("/")
     return {
         "cpu": round(psutil.cpu_percent(interval=0.1), 1),
@@ -2032,8 +2082,8 @@ _NODE_INSTALL_LOCK = threading.Lock()      # تثبيت Node واحد فقط ف�
 
 def _safe_node_install(path, log_fh, env, use_yarn=False, log=None):
     """npm/yarn install بحماية: حد رام + حماية الاستضافة + قفل + تنظيف عند الفشل."""
-    limit_mb = int(_env_num("INSTALL_MAX_RAM_MB", 400))
-    host_pct = int(_env_num("INSTALL_HOST_RAM_PCT", 85))
+    limit_mb = install_ram_limit_mb()
+    host_pct = int(_env_num("INSTALL_HOST_RAM_PCT", 80))
     timeout = int(_env_num("INSTALL_TIMEOUT_SEC", 900))
     if use_yarn:
         cmd = ["yarn", "install", "--network-concurrency", "2", "--non-interactive"]
@@ -2051,6 +2101,8 @@ def _safe_node_install(path, log_fh, env, use_yarn=False, log=None):
     with _NODE_INSTALL_LOCK:
         kw = {"start_new_session": True} if os.name != "nt" else {}
         try:
+            if os.name != "nt":
+                kw["preexec_fn"] = lambda: os.nice(15)
             proc = subprocess.Popen(cmd, cwd=path, stdout=log_fh, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, env=e, **kw)
         except Exception as ex:
@@ -2063,7 +2115,7 @@ def _safe_node_install(path, log_fh, env, use_yarn=False, log=None):
             if psutil:
                 try:
                     used = _tree_usage(proc.pid)[0]
-                    hp = psutil.virtual_memory().percent
+                    hp = container_mem().percent
                 except Exception:
                     pass
             if used > limit_mb:
@@ -2665,7 +2717,7 @@ def _guard_tick():
                 _cpu_strikes[pid] = 0
                 _kill_for_limit(pid, p, f"استهلاك معالج مستمر: {cpu:.0f}%")
     try:
-        vm = psutil.virtual_memory()
+        vm = container_mem()
         if vm.percent >= HOST_RAM_DANGER and usage and time.time() - _last_host_kill[0] > 60:
             _last_host_kill[0] = time.time()
             pid = max(usage, key=lambda x: usage[x][0])
@@ -3192,14 +3244,14 @@ def _run_pip(cmd, timeout):
         _why = []
 
         def _pip_watch():
-            lim = int(_env_num("INSTALL_MAX_RAM_MB", 400))
-            hpct = int(_env_num("INSTALL_HOST_RAM_PCT", 85))
+            lim = install_ram_limit_mb()
+            hpct = int(_env_num("INSTALL_HOST_RAM_PCT", 80))
             while not _stop.wait(1.0):
                 if not psutil or proc.poll() is not None:
                     return
                 try:
                     used = _tree_usage(proc.pid)[0]
-                    hp = psutil.virtual_memory().percent
+                    hp = container_mem().percent
                 except Exception:
                     continue
                 if used > lim or hp >= hpct:
