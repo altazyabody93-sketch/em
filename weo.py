@@ -199,8 +199,8 @@ def install_ram_limit_mb():
 
 
 # ---- حدود الأمان والموارد (تُضبط من متغيرات البيئة) ----
-MAX_ZIP_FILES = _env_num("MAX_ZIP_FILES", 4000)
-MAX_ZIP_TOTAL_MB = _env_num("MAX_ZIP_TOTAL_MB", 300)
+MAX_ZIP_FILES = _env_num("MAX_ZIP_FILES", 30000)
+MAX_ZIP_TOTAL_MB = _env_num("MAX_ZIP_TOTAL_MB", 600)
 MAX_ZIP_FILE_MB = _env_num("MAX_ZIP_FILE_MB", 100)
 MAX_ZIP_RATIO = _env_num("MAX_ZIP_RATIO", 300)
 MAX_PROJECT_MB = _env_num("MAX_PROJECT_MB", 500)
@@ -2083,13 +2083,21 @@ _NODE_INSTALL_LOCK = threading.Lock()      # تثبيت Node واحد فقط ف�
 def _safe_node_install(path, log_fh, env, use_yarn=False, log=None):
     """npm/yarn install بحماية: حد رام + حماية الاستضافة + قفل + تنظيف عند الفشل."""
     limit_mb = install_ram_limit_mb()
-    host_pct = int(_env_num("INSTALL_HOST_RAM_PCT", 80))
+    host_pct = int(_env_num("INSTALL_HOST_RAM_PCT", 90))
     timeout = int(_env_num("INSTALL_TIMEOUT_SEC", 900))
+    has_lock = os.path.isfile(os.path.join(path, "package-lock.json"))
     if use_yarn:
         cmd = ["yarn", "install", "--network-concurrency", "2", "--non-interactive"]
     else:
-        cmd = ["npm", "install", "--no-audit", "--no-fund", "--no-progress", "--omit=dev",
-               "--prefer-offline", "--maxsockets=2", "--loglevel=error"]
+        cmd = ["npm", "ci" if has_lock else "install", "--no-audit", "--no-fund", "--no-progress",
+               "--omit=dev", "--legacy-peer-deps", "--prefer-offline", "--maxsockets=2", "--loglevel=error"]
+        if not has_lock:
+            cmd.append("--no-package-lock")
+    marker = os.path.join(path, ".weo_installing")
+    try:
+        open(marker, "w").write(str(int(time.time())))
+    except Exception:
+        pass
     e = dict(env or os.environ)
     e["NODE_OPTIONS"] = f"--max-old-space-size={max(128, limit_mb // 2)}"
     e["npm_config_cache"] = os.path.join(path, ".npm_cache")
@@ -2109,7 +2117,7 @@ def _safe_node_install(path, log_fh, env, use_yarn=False, log=None):
             return False, f"تعذر تشغيل المثبّت: {ex}"
         t0, reason = time.time(), None
         while proc.poll() is None:
-            time.sleep(1)
+            time.sleep(0.25)
             used = 0.0
             hp = 0.0
             if psutil:
@@ -2138,10 +2146,8 @@ def _safe_node_install(path, log_fh, env, use_yarn=False, log=None):
     if rc != 0:
         shutil.rmtree(nm, ignore_errors=True)
         return False, f"فشل التثبيت (رمز {rc}) راجع السجلات"
-    os.makedirs(nm, exist_ok=True)
     try:
-        with open(os.path.join(nm, ".weo_install_ok"), "w") as fh:
-            fh.write(str(int(time.time())))
+        os.remove(marker)
     except Exception:
         pass
     return True, f"اكتمل تثبيت الحزم في {int(time.time() - t0)} ثانية"
@@ -2168,7 +2174,7 @@ def _build_cmd(pid, p, entry_path, log_fh, log_line, env):
             log_line("📝 تم إنشاء package.json تلقائياً")
             _sp(pid, note="📝 تم توليد package.json")
         _nm = os.path.join(p[4], "node_modules")
-        if not os.path.exists(os.path.join(_nm, ".weo_install_ok")):
+        if (not os.path.isdir(_nm)) or os.path.exists(os.path.join(p[4], ".weo_installing")) or not os.listdir(_nm):
             use_yarn = os.path.isfile(os.path.join(p[4], "yarn.lock")) and shutil.which("yarn")
             _sp(pid, note="📦 تثبيت حزم Node.js (وضع آمن للرام)...")
             ok_i, msg_i = _safe_node_install(p[4], log_fh, env, bool(use_yarn), log_line)
@@ -3245,7 +3251,7 @@ def _run_pip(cmd, timeout):
 
         def _pip_watch():
             lim = install_ram_limit_mb()
-            hpct = int(_env_num("INSTALL_HOST_RAM_PCT", 80))
+            hpct = int(_env_num("INSTALL_HOST_RAM_PCT", 90))
             while not _stop.wait(1.0):
                 if not psutil or proc.poll() is not None:
                     return
