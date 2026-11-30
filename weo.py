@@ -44,7 +44,7 @@ ensure_packages()
 # ============================================================
 # الإعدادات
 # ============================================================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "7798949296:AAG5p1jZp8ZVKgmbpQ2_47GYoZ_MdwTM9eM")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "7798949296:AAGC-GadMLzT2vz_pcGqk3krCcYDfnUtP9s")
 ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_IDS", "7325566792").split(",")]
 DEVELOPER_USERNAME = "E_E_72"
 
